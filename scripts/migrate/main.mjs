@@ -11,6 +11,7 @@
  *   node scripts/migrate/main.mjs cleanup --manifest <manifest 路径>
  */
 
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, statSync, rmSync } from "node:fs";
 import { homedir as defaultHomedir } from "node:os";
 import { dirname, join, basename } from "node:path";
@@ -173,13 +174,16 @@ export async function runMigration(opts) {
   });
   log("zcode 配置已写入（storage.dir 与 storage.sessionDbPath 两键），需重启 ZCode 后生效。");
 
-  // 重启衔接：默认派生脱机 waiter（等退出 → 增量同步 → Toast → 可选拉起）
+  // 重启衔接：默认派生脱机 waiter（等退出 → 增量同步 → 回写 manifest 同步时间戳 → Toast → 可选拉起）
   if (!skipWaiter) {
     const job = {
       srcRoot: oldCliRoot,
       destRoot: newCliRoot,
       dbPath: hasDb ? dbPath : null,
       destDbPath: hasDb ? join(newCliRoot, "db", "db.sqlite") : null,
+      // waiter 脱机留痕：同步完成时间戳回写 manifest（SKILL 验收依据）+ 全程 UTF-8 日志（权威回执）
+      manifestPath,
+      logPath: join(backupRoot, "waiter.log"),
       notifyTitle: "ZPowerPack 存储迁移",
       notifyBody: "增量同步完成，可随时重启 ZCode",
       launch: launch ?? null,
@@ -196,15 +200,21 @@ export async function runMigration(opts) {
   return { manifestPath, copied };
 }
 
-/** 派生脱机 waiter 子进程（detached，独立于本会话存续） */
-function spawnWaiterProcess(job, { log = (l) => console.log(l) } = {}) {
-  const { spawn } = spawnModule();
+/**
+ * 派生脱机 waiter 子进程（detached，独立于本会话存续）。
+ * @param {object} job waiter 作业参数（srcRoot/destRoot/dbPath/destDbPath/manifestPath/logPath/
+ *        notifyTitle/notifyBody/launch）
+ * @param {{log?: Function, spawner?: Function}} opts spawner 仅供测试注入录制 argv（须返回含 unref() 的句柄），默认真实 spawn
+ */
+export function spawnWaiterProcess(job, { log = (l) => console.log(l), spawner = spawn } = {}) {
   const waiterCli = fileURLToPath(new URL("./waiter.mjs", import.meta.url));
   const args = [waiterCli, "--src", job.srcRoot, "--dest", job.destRoot];
   if (job.dbPath && job.destDbPath) args.push("--db", job.dbPath, "--destDb", job.destDbPath);
+  if (job.manifestPath) args.push("--manifest", job.manifestPath);
+  if (job.logPath) args.push("--log", job.logPath);
   if (job.notifyTitle) args.push("--notify", `${job.notifyTitle}|${job.notifyBody ?? ""}`);
   if (job.launch) args.push("--launch", job.launch);
-  const child = spawn(process.execPath, args, { detached: true, stdio: "ignore", windowsHide: true });
+  const child = spawner(process.execPath, args, { detached: true, stdio: "ignore", windowsHide: true });
   child.unref();
 }
 

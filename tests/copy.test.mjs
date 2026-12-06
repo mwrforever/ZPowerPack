@@ -104,3 +104,18 @@ test("checkDiskSpace 返回正的可用字节数", async () => {
   const r = await checkDiskSpace(tmpdir());
   assert.ok(r.freeBytes > 0, "可用空间应为正数: " + r.freeBytes);
 });
+
+test("单层 20 万文件的子目录统计不爆栈（spread 展开回归）", async () => {
+  // V8 对 push(...arr) 的实参个数有栈上限（默认栈下约 12 万即抛 Maximum call stack size
+  // exceeded），真实 plugins 目录 19.7 万文件曾令迁移中止；此处以单层 20 万空文件复现最坏形态
+  const src = mkdtempSync(join(tmpdir(), "zpowerpack-copy-flat-"));
+  const flat = join(src, "flat");
+  mkdirSync(flat);
+  const total = 200000;
+  for (let i = 0; i < total; i++) writeFileSync(join(flat, `f-${i}.jsonl`), "", "utf8");
+  const dest = join(mkdtempSync(join(tmpdir(), "zpowerpack-copy-flat-dst-")), "cli");
+  const r = await copyTree(src, dest, { dryRun: true });
+  assert.equal(r.files, total, "应完整统计扁平子目录的全部文件");
+  assert.equal(r.bytes, 0, "空文件字节合计应为 0");
+  assert.equal(existsSync(dest), false, "dry-run 仍不得创建目标");
+});

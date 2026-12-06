@@ -1,6 +1,6 @@
 /**
- * v0.3 速率素条测试：速率状态机（仅主代理）+ 扩展接线（事件订阅/会话作用域推送/为空隐藏/
- * 停工保留末值）+ manifest 终局裁剪契约。
+ * v0.3.5 速率素条测试（final-only）：速率状态机（只认 final 真值）+ 扩展接线（事件订阅/
+ * 会话作用域推送/为空隐藏/停工保留末值）+ manifest 契约。
  */
 
 import { test } from "node:test";
@@ -9,12 +9,12 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { activate, deactivate, bindOnGenerate } from "../extension/main.js";
-import { createRateBoard, fmtRate, LIVE_WARMUP_EVENTS, RETRY_RESET_MS, STALE_STREAM_MS } from "../extension/core/live-rate.mjs";
+import { createRateBoard, fmtRate } from "../extension/core/live-rate.mjs";
 
 const ROOT = new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 
 /** 组装生成事件载荷（宿主 camelCase 契约） */
-function ev({ sessionId = "s1", requestId = "r1", phase = "streaming", tps = 428.6 } = {}) {
+function ev({ sessionId = "s1", requestId = "r1", phase = "final", tps = 120.8 } = {}) {
   return { sessionId, requestId, model: { providerId: "p", modelId: "m" }, phase, outputTokensPerSecond: tps };
 }
 
@@ -71,7 +71,7 @@ function makeCtx(opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// 速率状态机
+// 速率状态机（final-only）
 // ---------------------------------------------------------------------------
 
 test("fmtRate：1 位小数去尾零；非法数值返回 null", () => {
@@ -82,94 +82,47 @@ test("fmtRate：1 位小数去尾零；非法数值返回 null", () => {
   assert.equal(fmtRate(undefined), null);
 });
 
-test("速率状态机：开场先展示上一次精值，累计 4 条 streaming 后才切 ~ 估算（万级伪影不上屏）", () => {
+test("速率状态机：final 真值立即上屏；停工后精值长期保留", () => {
   const board = createRateBoard();
-  board.onEvent(ev({ phase: "final", tps: 120.8 }), 0);
-  assert.equal(board.displayFor("s1", 0), "120.8 tok/s");
+  assert.equal(board.displayFor("s1"), null, "无 final 前隐藏");
+  assert.equal(board.onEvent(ev({ tps: 120.77 })), true);
+  assert.equal(board.displayFor("s1"), "120.8 tok/s", "真实 token 速率精值");
+  assert.equal(board.onEvent(ev({ requestId: "r2", tps: 96 })), true);
+  assert.equal(board.displayFor("s1"), "96 tok/s", "下一请求结束后更新为新精值");
+});
 
-  // 新请求开场：前 4 条 streaming 全部不上屏，继续展示上一次精值（即使官方估算上万）
-  for (let i = 1; i <= LIVE_WARMUP_EVENTS; i++) {
-    assert.equal(board.onEvent(ev({ tps: 10000 }), i * 500), false, `第 ${i} 条 warm-up 不上屏`);
-    assert.equal(board.displayFor("s1", i * 500), "120.8 tok/s", "开场继续展示上一次精值");
+test("速率状态机：streaming 估算一律忽略——任何数值（含数千级伪影）都不上屏", () => {
+  const board = createRateBoard();
+  // 未热场时来再多 streaming 也保持隐藏（不编造数据）
+  for (const tps of [4666.67, 10000, 8500]) {
+    assert.equal(board.onEvent(ev({ phase: "streaming", tps })), false);
+    assert.equal(board.displayFor("s1"), null);
   }
-  // 第 5 条（约 +2s）切到实时估算
-  assert.equal(board.onEvent(ev({ tps: 428.66 }), (LIVE_WARMUP_EVENTS + 1) * 500), true);
-  assert.equal(board.displayFor("s1", (LIVE_WARMUP_EVENTS + 1) * 500), "~428.7 tok/s");
-
-  board.onEvent(ev({ phase: "final", tps: 130.4 }), (LIVE_WARMUP_EVENTS + 2) * 500);
-  assert.equal(board.displayFor("s1"), "130.4 tok/s", "final 是真实 token 精值");
+  // final 之后来 streaming（同请求或新请求）：继续显示 final 精值，估算不掺入
+  board.onEvent(ev({ phase: "final", tps: 120 }));
+  assert.equal(board.onEvent(ev({ requestId: "r9", phase: "streaming", tps: 9999 })), false);
+  assert.equal(board.displayFor("s1"), "120 tok/s");
 });
 
-test("速率状态机：同请求以末次官方推送值为准；多流取均值（新流 warm-up 期间看旧流）", () => {
+test("速率状态机：会话隔离；同值 final 去重不触发刷新", () => {
   const board = createRateBoard();
-  for (let i = 0; i <= LIVE_WARMUP_EVENTS; i++) board.onEvent(ev({ requestId: "r1", tps: 300 }), i * 500);
-  assert.equal(board.displayFor("s1", LIVE_WARMUP_EVENTS * 500), "~300 tok/s");
-
-  // r2 开场 4 条：不参与展示，继续显示 r1 的值
-  for (let i = 0; i < LIVE_WARMUP_EVENTS; i++) board.onEvent(ev({ requestId: "r2", tps: 500 }), 3000 + i * 500);
-  assert.equal(board.displayFor("s1", 4500), "~300 tok/s", "r2 尚在 warm-up，不参与展示");
-
-  board.onEvent(ev({ requestId: "r2", tps: 500 }), 3000 + LIVE_WARMUP_EVENTS * 500);
-  assert.equal(board.displayFor("s1", 5000), "~400 tok/s", "r2 过热身后与 r1 取均值");
-});
-
-test("速率状态机：会话隔离；final 后新一轮逐条 warm-up 保持上一精值，满 4 条后换新估算", () => {
-  const board = createRateBoard();
-  board.onEvent(ev({ sessionId: "s1", phase: "final", tps: 90 }), 0);
-  board.onEvent(ev({ sessionId: "s2", phase: "final", tps: 200 }), 0);
+  board.onEvent(ev({ sessionId: "s1", tps: 90 }));
+  board.onEvent(ev({ sessionId: "s2", tps: 200 }));
   assert.equal(board.displayFor("s1"), "90 tok/s");
   assert.equal(board.displayFor("s2"), "200 tok/s");
-
-  for (let i = 1; i <= LIVE_WARMUP_EVENTS; i++) {
-    board.onEvent(ev({ sessionId: "s1", requestId: "r9", tps: 250 }), i * 500);
-    assert.equal(board.displayFor("s1"), "90 tok/s", `第 ${i} 条 warm-up 保持上一精值`);
-  }
-  board.onEvent(ev({ sessionId: "s1", requestId: "r9", tps: 250 }), (LIVE_WARMUP_EVENTS + 1) * 500);
-  assert.equal(board.displayFor("s1", (LIVE_WARMUP_EVENTS + 1) * 500), "~250 tok/s");
-  assert.equal(board.displayFor("s2"), "200 tok/s", "其他会话不受影响");
+  // 同值重复 final：展示值未变（去重不刷新）
+  assert.equal(board.onEvent(ev({ sessionId: "s1", requestId: "r2", tps: 90 })), false);
+  assert.equal(board.onEvent(ev({ sessionId: "s1", requestId: "r3", tps: 90.04 })), true, "换值立即刷新");
 });
 
-test("速率状态机：缺键/非数值速率事件静默忽略（不编造数据）", () => {
+test("速率状态机：缺键/非数值/负值事件静默忽略（不编造数据）", () => {
   const board = createRateBoard();
   board.onEvent({});
   board.onEvent(ev({ tps: Number.NaN }));
-  board.onEvent({ sessionId: "s1", requestId: "r1", phase: "streaming", outputTokensPerSecond: "428" });
+  board.onEvent(ev({ tps: -3 }));
+  board.onEvent({ sessionId: "s1", phase: "final", outputTokensPerSecond: "120" });
+  board.onEvent({ sessionId: "", requestId: "r1", phase: "final", outputTokensPerSecond: 120 });
   assert.equal(board.displayFor("s1"), null);
-});
-
-test("速率状态机：请求静默超 3s 视为宿主重试/重置，重新 warm-up 并保留上一精值", () => {
-  const board = createRateBoard();
-  board.onEvent(ev({ phase: "final", tps: 120 }), 0);
-  for (let i = 0; i <= LIVE_WARMUP_EVENTS; i++) board.onEvent(ev({ tps: 150 }), 1000 + i * 500);
-  assert.equal(board.displayFor("s1", 1000 + LIVE_WARMUP_EVENTS * 500), "~150 tok/s");
-
-  // 静默超过阈值后同一 requestId 再推：宿主已清空累计窗口，重新 warm-up，回到上一精值
-  const gapAt = 1000 + LIVE_WARMUP_EVENTS * 500 + RETRY_RESET_MS + 1;
-  assert.equal(board.onEvent(ev({ tps: 10000 }), gapAt), false, "重试首帧不上屏");
-  assert.equal(board.displayFor("s1", gapAt), "120 tok/s", "回到上一精值");
-  for (let i = 1; i < LIVE_WARMUP_EVENTS; i++) board.onEvent(ev({ tps: 10000 }), gapAt + i * 500);
-  assert.equal(board.displayFor("s1", gapAt + (LIVE_WARMUP_EVENTS - 1) * 500), "120 tok/s");
-  board.onEvent(ev({ tps: 140 }), gapAt + LIVE_WARMUP_EVENTS * 500);
-  assert.equal(board.displayFor("s1", gapAt + LIVE_WARMUP_EVENTS * 500), "~140 tok/s");
-});
-
-test("速率状态机：滞留流（取消/失败无 final）超时后不再假装生成中；final 精值永久保留", () => {
-  const board = createRateBoard();
-  for (let i = 0; i <= LIVE_WARMUP_EVENTS; i++) board.onEvent(ev({ tps: 120 }), i * 500);
-  const liveAt = LIVE_WARMUP_EVENTS * 500;
-  assert.equal(board.displayFor("s1", liveAt), "~120 tok/s");
-
-  const staleAt = liveAt + STALE_STREAM_MS + 1;
-  assert.equal(board.displayFor("s1", staleAt), null, "滞留且无 final → 隐藏，不显示 ~ 假装在跑");
-  board.expire(staleAt);
-  assert.equal(board.displayFor("s1", staleAt), null);
-
-  // final 精值不受滞留清理影响：停工后「之前的速率」永久保留
-  const board2 = createRateBoard();
-  for (let i = 0; i <= LIVE_WARMUP_EVENTS; i++) board2.onEvent(ev({ tps: 120 }), i * 500);
-  board2.onEvent(ev({ phase: "final", tps: 121 }), (LIVE_WARMUP_EVENTS + 1) * 500);
-  board2.expire(999999999);
-  assert.equal(board2.displayFor("s1", 999999999), "121 tok/s");
 });
 
 // ---------------------------------------------------------------------------
@@ -191,54 +144,41 @@ test("activate：可见会话无数据 → 推 visible:false（为空不展示�
   handle.stop();
 });
 
-test("activate：生成事件点亮当前会话素条，final 后继续展示之前的速率；同值去重", async () => {
+test("activate：final 点亮当前会话素条；streaming 零推送；final 后保留精值；同值去重", async () => {
   const { ctx, calls, listeners } = makeCtx({ visibleSessions: [{ sessionId: "s1" }, { sessionId: "s2" }] });
   await activate(ctx, { log: () => {} });
   await flush();
   calls.slots.length = 0;
 
-  // 只给 s1 推事件：开场 4 条 streaming 全部不上屏（先展示上一次精值/无历史则隐藏）；第 5 条才点亮
-  for (let i = 0; i < LIVE_WARMUP_EVENTS; i++) {
-    listeners.generate(ev({ sessionId: "s1", tps: 10000 }), 1000 + i * 500);
-    assert.deepEqual(calls.slots, [], `第 ${i + 1} 条 warm-up 不上屏`);
+  // streaming 阶段（含数千级伪影值）素条保持隐藏
+  for (const tps of [10000, 8500, 428.66]) {
+    listeners.generate(ev({ sessionId: "s1", phase: "streaming", tps }));
+    assert.deepEqual(calls.slots, [], "streaming 估算不上屏");
   }
-  listeners.generate(ev({ sessionId: "s1", tps: 428.66 }), 1000 + LIVE_WARMUP_EVENTS * 500);
-  assert.deepEqual(calls.slots, [
-    { id: "zpowerpack-mini", patch: { text: "~428.7 tok/s", visible: true }, scope: { sessionId: "s1" } },
-  ]);
-
-  // final 绕过节流立即上屏（真实 token 精值）；s2 仍隐藏但同值已推过 → 不重复推
-  calls.slots.length = 0;
-  listeners.generate(ev({ sessionId: "s1", phase: "final", tps: 120.77 }), 1000 + (LIVE_WARMUP_EVENTS + 1) * 500);
+  // final 立即上屏（真实 token 速率精值）
+  listeners.generate(ev({ sessionId: "s1", phase: "final", tps: 120.77 }));
   assert.deepEqual(calls.slots, [
     { id: "zpowerpack-mini", patch: { text: "120.8 tok/s", visible: true }, scope: { sessionId: "s1" } },
   ]);
 
-  // 同一 final 值重复到达 → 去重零推送
+  // 同一 final 值重复到达 → 去重零推送；s2 无数据保持隐藏（同值已推过）
   calls.slots.length = 0;
-  listeners.generate(ev({ sessionId: "s1", phase: "final", tps: 120.77 }), 1000 + (LIVE_WARMUP_EVENTS + 2) * 500);
+  listeners.generate(ev({ sessionId: "s1", phase: "final", tps: 120.77 }));
   assert.equal(calls.slots.length, 0);
   deactivate();
 });
 
-test("activate：streaming 1s 节流只刷一次，final 绕过；warm-up 事件不占节流窗口", async () => {
+test("activate：新请求结束后精值替换旧值并立即上屏", async () => {
   const { ctx, calls, listeners } = makeCtx({ visibleSessions: [{ sessionId: "s1" }] });
   await activate(ctx, { log: () => {} });
   await flush();
+  listeners.generate(ev({ sessionId: "s1", phase: "final", tps: 120 }));
   calls.slots.length = 0;
 
-  // 前 4 条 warm-up：不上屏、不占节流
-  for (let i = 0; i < LIVE_WARMUP_EVENTS; i++) listeners.generate(ev({ tps: 100 }), 2000 + i * 500);
-  // 第 5 条：立即上屏
-  listeners.generate(ev({ tps: 200 }), 2000 + LIVE_WARMUP_EVENTS * 500);
-  // 第 6 条：1s 内被节流
-  listeners.generate(ev({ tps: 250 }), 2000 + LIVE_WARMUP_EVENTS * 500 + 100);
-  assert.equal(calls.slots.length, 1, "1s 内后续可展示事件被节流");
-  assert.equal(calls.slots[0].patch.text, "~200 tok/s");
-
-  listeners.generate(ev({ phase: "final", tps: 300 }), 2000 + LIVE_WARMUP_EVENTS * 500 + 200);
-  assert.equal(calls.slots.length, 2, "final 不受节流约束");
-  assert.equal(calls.slots[1].patch.text, "300 tok/s");
+  listeners.generate(ev({ sessionId: "s1", requestId: "r2", phase: "final", tps: 96.5 }));
+  assert.deepEqual(calls.slots, [
+    { id: "zpowerpack-mini", patch: { text: "96.5 tok/s", visible: true }, scope: { sessionId: "s1" } },
+  ]);
   deactivate();
 });
 
@@ -248,7 +188,7 @@ test("activate：workbench 不可达 → 只跟随最近事件会话；无事件
   await flush();
   assert.equal(calls.slots.length, 0, "无会话目标时不得推全局值");
 
-  listeners.generate(ev({ sessionId: "s9", phase: "final", tps: 88 }), 1000);
+  listeners.generate(ev({ sessionId: "s9", phase: "final", tps: 88 }));
   assert.deepEqual(calls.slots, [
     { id: "zpowerpack-mini", patch: { text: "88 tok/s", visible: true }, scope: { sessionId: "s9" } },
   ]);
@@ -259,7 +199,7 @@ test("activate：workbench 变更 → 新会话按自身数据补推（有值上
   const { ctx, calls, listeners } = makeCtx({ visibleSessions: [{ sessionId: "s1" }] });
   await activate(ctx, { log: () => {} });
   await flush();
-  listeners.generate(ev({ sessionId: "s2", phase: "final", tps: 300 }), 1000);
+  listeners.generate(ev({ sessionId: "s2", phase: "final", tps: 300 }));
   calls.slots.length = 0;
 
   // 用户切到 s2：s2 有历史精值上屏；s1 的隐藏值激活时已推过 → 去重不重复推
@@ -314,12 +254,12 @@ test("stop/deactivate：退订生成订阅与 workbench 订阅各一次，重复
 });
 
 // ---------------------------------------------------------------------------
-// manifest 终局裁剪契约
+// manifest 终局契约
 // ---------------------------------------------------------------------------
 
-test("manifest：0.3.3、无视图入口、composer.status 单条且命令目标已声明", () => {
+test("manifest：0.3.5、无视图入口、composer.status 单条且命令目标已声明", () => {
   const plugin = JSON.parse(readFileSync(join(ROOT, ".zcode-plugin", "plugin.json"), "utf8"));
-  assert.equal(plugin.version, "0.3.3");
+  assert.equal(plugin.version, "0.3.5");
   assert.equal(plugin.extension.engines.zcode, "^1.4.0");
   assert.ok(!plugin.extension.main.startsWith("/") && !plugin.extension.main.includes(".."), "main 必须是插件根内相对路径");
   assert.equal(plugin.extension.contributes.views, undefined, "详情面板已砍除");
@@ -342,9 +282,9 @@ test("manifest：0.3.3、无视图入口、composer.status 单条且命令目标
   assert.equal(item.target.view, undefined, "不得指向视图");
 });
 
-test("manifest：描述只承诺实时速率（不再宣传额度/趋势）；marketplace 版本同步", () => {
+test("manifest：描述只承诺真实速率（不再宣传额度/趋势/实时估算）；marketplace 版本同步", () => {
   const plugin = JSON.parse(readFileSync(join(ROOT, ".zcode-plugin", "plugin.json"), "utf8"));
-  for (const banned of ["额度", "趋势", "看板", "套餐"]) {
+  for (const banned of ["额度", "趋势", "看板", "套餐", "实时"]) {
     assert.ok(!plugin.description.includes(banned), `描述不得再含「${banned}」`);
   }
   const market = JSON.parse(readFileSync(join(ROOT, "marketplace.json"), "utf8"));

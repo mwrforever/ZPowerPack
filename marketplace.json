@@ -6,11 +6,11 @@
     {
       "name": "zpowerpack",
       "source": "./",
-      "description": "ZPowerPack：zcode 存储迁移向导与当前会话实时 token 速率常驻条。",
-      "version": "0.3.3",
+      "description": "ZPowerPack：zcode 存储迁移向导与每请求结束后的真实 token 速率常驻条。",
+      "version": "0.3.5",
       "author": { "name": "ZPowerPack" },
       "category": "tools",
-      "keywords": ["存储迁移", "实时速率"]
+      "keywords": ["存储迁移", "请求速率"]
     }
   ]
 }

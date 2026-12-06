@@ -1,7 +1,7 @@
 {
   "name": "zpowerpack",
-  "version": "0.3.3",
-  "description": "ZPowerPack：zcode 存储迁移向导与当前会话实时 token 速率常驻条。",
+  "version": "0.3.5",
+  "description": "ZPowerPack：zcode 存储迁移向导与每请求结束后的真实 token 速率常驻条。",
   "author": { "name": "ZPowerPack" },
   "license": "MIT",
   "skills": "skills",
@@ -11,13 +11,13 @@
     "activationEvents": ["onAvailable"],
     "contributes": {
       "commands": [
-        { "id": "zpowerpack-rate-status", "title": "ZPowerPack 实时速率状态" }
+        { "id": "zpowerpack-rate-status", "title": "ZPowerPack 请求速率状态" }
       ]
     }
   },
   "slots": {
     "composer.status": [
-      { "id": "zpowerpack-mini", "order": 1, "icon": "gauge", "title": "ZPowerPack 实时速率", "target": { "command": "zpowerpack-rate-status" } }
+      { "id": "zpowerpack-mini", "order": 1, "icon": "gauge", "title": "ZPowerPack 请求速率", "target": { "command": "zpowerpack-rate-status" } }
     ]
   }
 }

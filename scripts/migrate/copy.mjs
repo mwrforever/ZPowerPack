@@ -41,8 +41,11 @@ function walkFiles(root, rel = "") {
   for (const name of readdirSync(join(root, rel))) {
     const relPath = rel ? rel + "/" + name : name;
     const st = statSync(join(root, relPath));
-    if (st.isDirectory()) out.push(...walkFiles(root, relPath));
-    else out.push({ rel: relPath, size: st.size });
+    // 逐项压栈而非 spread 展开：plugins 下聚合数万文件的 node_modules 会让 push(...arr) 超出
+    // V8 参数上限抛 Maximum call stack size exceeded（实测 0.3.4 迁移真实 plugins 目录即中止）
+    if (st.isDirectory()) {
+      for (const f of walkFiles(root, relPath)) out.push(f);
+    } else out.push({ rel: relPath, size: st.size });
   }
   return out;
 }

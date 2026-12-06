@@ -7,9 +7,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 
-import { waitForExit, runIncrementalSync, notifyWindows, launchZCode } from "../scripts/migrate/waiter.mjs";
+import { waitForExit, runIncrementalSync, syncAndReport, notifyWindows, launchZCode } from "../scripts/migrate/waiter.mjs";
+import { initManifest, readManifest } from "../scripts/migrate/manifest.mjs";
 
 test("waitForExit：probe 前两次 true 后 false → 正常完成", async () => {
   let calls = 0;
@@ -86,6 +87,42 @@ test("runIncrementalSync：dbPath/destDbPath 提供时对数据库做在线备�
   const d2 = new DatabaseSync(destDbPath, { readOnly: true });
   assert.equal(d2.prepare("SELECT COUNT(*) AS n FROM t").get().n, 2, "第二次备份应覆盖为最新快照");
   d2.close();
+});
+
+test("syncAndReport：同步完成后回写 manifest sync-complete 时间戳（验收第 5 条核对依据）", async () => {
+  const src = mkdtempSync(join(tmpdir(), "zpowerpack-sync-src-"));
+  const destRoot = join(mkdtempSync(join(tmpdir(), "zpowerpack-sync-dst-")), "cli");
+  writeFileSync(join(src, "a.txt"), "内容", "utf8");
+  const backupRoot = join(mkdtempSync(join(tmpdir(), "zpowerpack-sync-man-")), "backup");
+  const manifestPath = initManifest(backupRoot, { targetRoot: dirname(destRoot), sourceRoot: src });
+
+  await syncAndReport({ srcRoot: src, destRoot, manifestPath });
+  const manifest = readManifest(manifestPath);
+  const last = manifest.phases.at(-1);
+  assert.equal(last.phase, "sync-complete", "末阶段应为同步完成");
+  assert.ok(last.detail.includes("差异"), "详情应含校验差异摘要: " + last.detail);
+  assert.match(last.at, /^\d{4}-\d{2}-\d{2}T/, "应有 ISO 时间戳供验收比对");
+});
+
+test("syncAndReport：同步失败回写 sync-failed 并原样抛错（阶段轨迹不缺环）", async () => {
+  const backupRoot = join(mkdtempSync(join(tmpdir(), "zpowerpack-syncfail-")), "backup");
+  const manifestPath = initManifest(backupRoot, { targetRoot: "E:\\nonexistent-target" });
+  // 源根不存在 → copyTree 失败，触发失败回写路径
+  await assert.rejects(
+    () => syncAndReport({ srcRoot: join(backupRoot, "no-such-src"), destRoot: join(backupRoot, "no-dst"), manifestPath }),
+  );
+  const manifest = readManifest(manifestPath);
+  const last = manifest.phases.at(-1);
+  assert.equal(last.phase, "sync-failed", "失败须留痕");
+  assert.ok(last.detail.includes("增量同步失败"), "详情应为中文失败语义: " + last.detail);
+});
+
+test("syncAndReport：无 manifestPath 时只同步不回写（旧用法兼容）", async () => {
+  const src = mkdtempSync(join(tmpdir(), "zpowerpack-sync-legacy-"));
+  const destRoot = join(mkdtempSync(join(tmpdir(), "zpowerpack-sync-legdst-")), "cli");
+  writeFileSync(join(src, "b.txt"), "旧用法", "utf8");
+  const r = await syncAndReport({ srcRoot: src, destRoot });
+  assert.equal(r.mismatchCount, 0, "正常收敛应为零差异");
 });
 
 test("notifyWindows：以 powershell Toast 调用且标题正文含于命令行", async () => {

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { runMigration, cleanupOldData } from "../scripts/migrate/main.mjs";
+import { runMigration, cleanupOldData, spawnWaiterProcess } from "../scripts/migrate/main.mjs";
 import { readManifest } from "../scripts/migrate/manifest.mjs";
 
 /** 组装一次迁移的完整临时环境：假 home（zcode config 含未知键与敏感键）+ 假 cli 数据树 + 目标目录 */
@@ -212,4 +212,52 @@ test("cleanup：当前 zcode 配置仍指向待删根时拒绝清理（护栏：
     },
   );
   assert.equal(existsSync(join(env0.oldCliRoot, "rollout")), true, "拒绝后源数据必须保留");
+});
+
+test("spawnWaiterProcess 组装完整 argv 并以 detached 派生（spawnModule 未定义回归）", () => {
+  // 该路径曾因引用不存在的 spawnModule 抛 ReferenceError，waiter 从未派生导致增量同步缺失；
+  // stub waiter 注入绕过了它，故此处直接以录制 spawner 断言真实派生参数
+  const calls = [];
+  const stub = { unref() {} };
+  spawnWaiterProcess(
+    {
+      srcRoot: "C:\\old\\cli",
+      destRoot: "E:\\new\\cli",
+      dbPath: "C:\\old\\cli\\db\\db.sqlite",
+      destDbPath: "E:\\new\\cli\\db\\db.sqlite",
+      manifestPath: "E:\\new\\zpowerpack-backup\\manifest.json",
+      logPath: "E:\\new\\zpowerpack-backup\\waiter.log",
+      notifyTitle: "ZPowerPack",
+      notifyBody: "增量同步完成",
+      launch: "E:\\ZCode.exe",
+    },
+    { spawner: (file, args, opts) => { calls.push({ file, args, opts }); return stub; } },
+  );
+  assert.equal(calls.length, 1, "应派生恰好一次");
+  const { file, args, opts } = calls[0];
+  assert.equal(file, process.execPath, "应以当前 node 派生");
+  assert.ok(args[0].endsWith(join("scripts", "migrate", "waiter.mjs")), "应指向 waiter 脚本");
+  const pick = (flag) => args[args.indexOf(flag) + 1];
+  assert.equal(pick("--src"), "C:\\old\\cli");
+  assert.equal(pick("--dest"), "E:\\new\\cli");
+  assert.equal(pick("--db"), "C:\\old\\cli\\db\\db.sqlite");
+  assert.equal(pick("--destDb"), "E:\\new\\cli\\db\\db.sqlite");
+  assert.equal(pick("--manifest"), "E:\\new\\zpowerpack-backup\\manifest.json", "脱机同步时间戳须回写 manifest");
+  assert.equal(pick("--log"), "E:\\new\\zpowerpack-backup\\waiter.log", "脱机全程须有 UTF-8 日志回执");
+  assert.equal(pick("--notify"), "ZPowerPack|增量同步完成");
+  assert.equal(pick("--launch"), "E:\\ZCode.exe");
+  assert.equal(opts.detached, true, "必须 detached 使 waiter 脱离会话存续");
+  assert.equal(opts.stdio, "ignore");
+});
+
+test("spawnWaiterProcess 缺 db/notify/launch 时不拼对应参数", () => {
+  const calls = [];
+  spawnWaiterProcess(
+    { srcRoot: "C:\\old\\cli", destRoot: "E:\\new\\cli" },
+    { spawner: (file, args) => { calls.push(args); return { unref() {} }; } },
+  );
+  const args = calls[0];
+  for (const flag of ["--db", "--destDb", "--notify", "--launch"]) {
+    assert.ok(!args.includes(flag), `缺作业参数时不得拼出 ${flag}`);
+  }
 });
